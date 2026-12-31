@@ -1,0 +1,32 @@
+[package]
+name = "memory-lattice"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+publish = true
+description = "Offline-first CRDT agent memory: named memory cells that auto-resolve conflicts across devices with receipted merges. No cloud account."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SuperInstance/memory-lattice"
+homepage = "https://crates.io/crates/memory-lattice"
+documentation = "https://docs.rs/memory-lattice"
+keywords = ["crdt", "agent-memory", "offline-first", "receipts", "convergence"]
+categories = ["data-structures", "cryptography"]
+
+[dependencies]
+# Our published crates, by version. memory-lattice COMPOSES their join/merge;
+# it does not duplicate lattice code.
+weight-lattice = "0.1.1"          # per-field join cells: OrCell, LwwCell, ActorCounts, HlcWord (MSRV 1.70)
+tensor-region-merge = "0.1.1"     # 3-way region merge: deterministic, conflict provenance (MSRV 1.70)
+receipt-ledger = "0.1.0"          # receipt each merge: hash-chained, tamper-localized, replayable (MSRV 1.70)
+
+# bare-lattice is deliberately NOT a dependency (map-without-depending, house
+# precedent set by verdict-log in receipt-ledger): every published version
+# needs rustc >= 1.79 -- 0.2.x declares rust-version = "1.79" and cargo 1.70
+# refuses it outright; 0.1.0 declares nothing but uses inline-const array
+# expressions that rustc 1.70 rejects (E0658). The MSRV 1.70 gate therefore
+# maps the join-cell role onto weight-lattice 0.1.1, the same join-semilattice
+# discipline (OrCell / LwwCell / MaxWord / ActorCounts / HlcWord) at MSRV 1.70.
+# Evidence and the remap plan live in RESULTS.md.
+
+# Standalone: never pulled into a parent workspace.
+[workspace]
