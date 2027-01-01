@@ -11,11 +11,14 @@
 use std::collections::BTreeMap;
 use std::string::String;
 
+use forget_cert::ErasureReceipt;
 use receipt_ledger::{payload_sha256, Digest, Ledger, Receipt, Verdict};
-use tensor_region_merge::{Edit, EditError};
+use tensor_region_merge::Edit;
 use weight_lattice::{HlcWord, JoinSemilattice};
 
 use crate::cell::MemoryCell;
+use crate::delete::{verify_cell_delete, verify_presented_receipt, DeleteVerdict};
+use crate::error::StoreError;
 use crate::receipt::{
     merge_record_bytes, CellConflict, MergeOutcome, ACTION_CLEAN, ACTION_CONFLICTED,
 };
@@ -23,6 +26,15 @@ use crate::receipt::{
 /// Actor label used when a store is built with an empty device label (the
 /// ledger refuses empty actor labels; this keeps the store total).
 const FALLBACK_DEVICE: &str = "memory-lattice/unlabeled";
+
+/// Canonical receipt bytes, refused unless decode and re-encode agree.
+fn canonical_receipt_bytes(receipt: &ErasureReceipt) -> Result<Vec<u8>, StoreError> {
+    let bytes = receipt.to_bytes();
+    match ErasureReceipt::from_bytes(&bytes) {
+        Ok(decoded) if decoded.to_bytes() == bytes => Ok(bytes),
+        _ => Err(StoreError::ReceiptDecode),
+    }
+}
 
 /// One device's copy of the agent memory.
 ///
@@ -89,42 +101,214 @@ impl MemoryStore {
         self.cells.get(name)
     }
 
-    /// The mutable cell named `name`, if present.
+    /// The mutable cell named `name`, if present and not tombstoned.
+    ///
+    /// A tombstoned cell returns `None` so a casual mutation cannot restore
+    /// a live value. [`replace_cell`](Self::replace_cell) remains the
+    /// disclosed local transplant.
     pub fn cell_mut(&mut self, name: &str) -> Option<&mut MemoryCell> {
-        self.cells.get_mut(name)
+        match self.cells.get(name) {
+            Some(cell) if cell.is_tombstoned() => None,
+            Some(_) => self.cells.get_mut(name),
+            None => None,
+        }
     }
 
     /// Record a region write to `name`: the edit joins the cell's lane, the
     /// content digest joins the LWW register, and `edit.actor` becomes an
     /// observer.
-    pub fn write(&mut self, name: &str, ts: HlcWord, edit: Edit) -> Result<(), EditError> {
+    ///
+    /// A tombstoned cell is refused with [`StoreError::Tombstoned`] and is
+    /// not mutated. 0.1.0 returned `Result<(), EditError>`; the move to
+    /// [`StoreError`] is disclosed in RESULTS.md.
+    pub fn write(&mut self, name: &str, ts: HlcWord, edit: Edit) -> Result<(), StoreError> {
+        if self
+            .cells
+            .get(name)
+            .map(|cell| cell.is_tombstoned())
+            .unwrap_or(false)
+        {
+            return Err(StoreError::Tombstoned);
+        }
         let cell = self
             .cells
             .entry(name.to_string())
             .or_insert_with(|| MemoryCell::new(name));
-        cell.write(ts, edit)?;
+        cell.write(ts, edit).map_err(|e| match e {
+            crate::error::CellError::Edit(edit) => StoreError::Edit(edit),
+            crate::error::CellError::Tombstoned => StoreError::Tombstoned,
+        })?;
         self.clock.join(&ts);
         Ok(())
     }
 
     /// Record that `actor` observed `name` at `ts` (no content change).
+    ///
+    /// A tombstoned cell ignores the observation. Use
+    /// [`try_observe`](Self::try_observe) to see the refusal.
     pub fn observe(&mut self, name: &str, actor: u32, ts: HlcWord) {
+        let _ = self.try_observe(name, actor, ts);
+    }
+
+    /// Record an observation, refusing a tombstoned cell.
+    pub fn try_observe(&mut self, name: &str, actor: u32, ts: HlcWord) -> Result<(), StoreError> {
+        if self
+            .cells
+            .get(name)
+            .map(|cell| cell.is_tombstoned())
+            .unwrap_or(false)
+        {
+            return Err(StoreError::Tombstoned);
+        }
         let cell = self
             .cells
             .entry(name.to_string())
             .or_insert_with(|| MemoryCell::new(name));
-        cell.record_observation(actor, ts);
+        cell.try_record_observation(actor, ts)
+            .map_err(|_| StoreError::Tombstoned)?;
         self.clock.join(&ts);
+        Ok(())
     }
 
     /// Record a content write to `name` without a region edit.
+    ///
+    /// A tombstoned cell ignores the write. Use
+    /// [`try_set_value`](Self::try_set_value) to see the refusal.
     pub fn set_value(&mut self, name: &str, actor: u32, ts: HlcWord, digest: [u8; 32]) {
+        let _ = self.try_set_value(name, actor, ts, digest);
+    }
+
+    /// Record a content write, refusing a tombstoned cell.
+    pub fn try_set_value(
+        &mut self,
+        name: &str,
+        actor: u32,
+        ts: HlcWord,
+        digest: [u8; 32],
+    ) -> Result<(), StoreError> {
+        if self
+            .cells
+            .get(name)
+            .map(|cell| cell.is_tombstoned())
+            .unwrap_or(false)
+        {
+            return Err(StoreError::Tombstoned);
+        }
         let cell = self
             .cells
             .entry(name.to_string())
             .or_insert_with(|| MemoryCell::new(name));
-        cell.set_value(actor, ts, digest);
+        cell.try_set_value(actor, ts, digest)
+            .map_err(|_| StoreError::Tombstoned)?;
         self.clock.join(&ts);
+        Ok(())
+    }
+
+    /// Tombstone `name` without a receipt. Creates the cell if it is
+    /// missing, so the delete propagates on merge. The verdict of this
+    /// delete is unreceipted, never certified erasure.
+    pub fn tombstone(&mut self, name: &str, actor: u32, ts: HlcWord) {
+        let cell = self
+            .cells
+            .entry(name.to_string())
+            .or_insert_with(|| MemoryCell::new(name));
+        cell.apply_tombstone(actor, ts, None);
+        self.clock.join(&ts);
+    }
+
+    /// Tombstone `name` and bind a forget-cert receipt.
+    ///
+    /// The receipt's `target_digest` must equal the content digest recorded
+    /// at tombstone time (`[0; 32]` when the cell had no live value). The
+    /// receipt is stored as canonical bytes. Binding does not by itself
+    /// certify erasure: [`verify_delete`](Self::verify_delete) still asks
+    /// forget-cert.
+    pub fn tombstone_receipted(
+        &mut self,
+        name: &str,
+        actor: u32,
+        ts: HlcWord,
+        receipt: &ErasureReceipt,
+    ) -> Result<(), StoreError> {
+        let bytes = canonical_receipt_bytes(receipt)?;
+        let cell = self
+            .cells
+            .entry(name.to_string())
+            .or_insert_with(|| MemoryCell::new(name));
+        let target = if cell.is_tombstoned() {
+            let matched = cell
+                .tombstones()
+                .iter()
+                .any(|record| record.target_digest() == receipt.target_digest);
+            if !matched {
+                return Err(StoreError::TargetMismatch);
+            }
+            receipt.target_digest
+        } else {
+            cell.register_digest().unwrap_or([0u8; 32])
+        };
+        if receipt.target_digest != target {
+            // Do not leave a newly created empty cell behind if the name
+            // was missing and the bind failed before any tombstone.
+            let drop_empty = !cell.is_tombstoned() && cell.is_bottom();
+            if drop_empty {
+                self.cells.remove(name);
+            }
+            return Err(StoreError::TargetMismatch);
+        }
+        cell.apply_tombstone_for_target(actor, ts, target, Some(bytes));
+        self.clock.join(&ts);
+        Ok(())
+    }
+
+    /// Bind a forget-cert receipt onto an existing tombstone.
+    pub fn bind_erasure_receipt(
+        &mut self,
+        name: &str,
+        actor: u32,
+        ts: HlcWord,
+        receipt: &ErasureReceipt,
+    ) -> Result<(), StoreError> {
+        let bytes = canonical_receipt_bytes(receipt)?;
+        let cell = self.cells.get_mut(name).ok_or(StoreError::MissingCell)?;
+        if !cell.is_tombstoned() {
+            return Err(StoreError::NotTombstoned);
+        }
+        let matches = cell
+            .tombstones()
+            .iter()
+            .any(|record| record.target_digest() == receipt.target_digest);
+        if !matches {
+            return Err(StoreError::TargetMismatch);
+        }
+        cell.apply_tombstone_for_target(actor, ts, receipt.target_digest, Some(bytes));
+        self.clock.join(&ts);
+        Ok(())
+    }
+
+    /// Verify the delete state of `name` against an optional forget-cert
+    /// store. A missing cell is [`DeleteVerdict::Live`] only when absent
+    /// and never written; a missing name returns `None`.
+    pub fn verify_delete<const N: usize>(
+        &self,
+        name: &str,
+        store: Option<&forget_cert::ErasureStore<N>>,
+    ) -> Option<DeleteVerdict> {
+        self.cells
+            .get(name)
+            .map(|cell| verify_cell_delete(cell, store))
+    }
+
+    /// Verify a receipt presented against `name`.
+    pub fn verify_presented<const N: usize>(
+        &self,
+        name: &str,
+        receipt: &ErasureReceipt,
+        store: &forget_cert::ErasureStore<N>,
+    ) -> Option<DeleteVerdict> {
+        self.cells
+            .get(name)
+            .map(|cell| verify_presented_receipt(cell, receipt, store))
     }
 
     /// The canonical store digest: SHA-256 over the canonical encoding.

@@ -15,21 +15,43 @@
 //! actor order, and lane edits in [`tensor_region_merge::Edit::cmp_key`]
 //! order. The encoding is canonical: one store state has exactly one byte
 //! string, and `from_bytes(to_bytes(store)) == store`.
+//!
+//! A store with no tombstoned cell ends after the last cell, byte-identical
+//! to 0.1.0. When at least one cell is tombstoned, a trailer follows:
+//!
+//! ```text
+//! "MLTOMB1" | tomb_count u32
+//!   per tombstoned cell, ascending name:
+//!     name_len u32 | name
+//!     record_count u32
+//!     per record, canonical order:
+//!       ts u64 | actor u64 | target_digest[32]
+//!       receipt_len u32 | receipt bytes
+//! ```
+//!
+//! `receipt_len = 0` means the record is an unreceipted delete. A non-zero
+//! receipt must be canonical `forget-cert` bytes whose `target_digest`
+//! matches the record.
 
 use std::collections::BTreeMap;
 use std::string::String;
 
+use forget_cert::ErasureReceipt;
 use tensor_region_merge::{Edit, Region};
 use weight_lattice::{ActorCounts, ActorLane, HlcWord, LwwCell};
 
 use crate::cell::MemoryCell;
 use crate::store::MemoryStore;
+use crate::tombstone::{records_are_canonical, TombstoneRecord};
 
 /// Magic bytes at the start of every encoded store.
 pub const MAGIC: [u8; 4] = *b"MLAT";
 
 /// Encoding version this crate writes and reads.
 pub const VERSION: u8 = 1;
+
+/// Trailer magic written only when at least one cell is tombstoned.
+pub const TOMBSTONE_MAGIC: &[u8; 7] = b"MLTOMB1";
 
 /// Device label given to a store rebuilt from bytes (the encoding does not
 /// carry the label; it is a receipt-side identity, not state).
@@ -44,6 +66,10 @@ pub enum OrderKind {
     ObservationActor,
     /// Lane edits were not in canonical [`Edit::cmp_key`] order.
     LaneEdit,
+    /// Tombstone trailer names were not strictly ascending.
+    TombstoneName,
+    /// Tombstone records were not in canonical order.
+    TombstoneRecord,
 }
 
 /// Errors from [`MemoryStore::from_bytes`].
@@ -82,6 +108,19 @@ pub enum DecodeError {
         /// Index of the offending edit.
         index: usize,
     },
+    /// The tombstone trailer was present but malformed.
+    BadTombstoneTrailer,
+    /// A tombstone trailer named a cell that is not in the body.
+    UnknownTombstoneCell {
+        /// Index of the offending trailer entry.
+        index: usize,
+    },
+    /// Bound receipt bytes were not a canonical forget-cert receipt, or
+    /// the receipt target did not match the tombstone record.
+    BadReceipt {
+        /// Index of the offending trailer entry.
+        index: usize,
+    },
 }
 
 impl core::fmt::Display for DecodeError {
@@ -103,6 +142,16 @@ impl core::fmt::Display for DecodeError {
             }
             DecodeError::BadEdit { index } => {
                 write!(f, "lane edit at index {index} names a degenerate region")
+            }
+            DecodeError::BadTombstoneTrailer => f.write_str("malformed tombstone trailer"),
+            DecodeError::UnknownTombstoneCell { index } => {
+                write!(
+                    f,
+                    "tombstone trailer names an unknown cell at index {index}"
+                )
+            }
+            DecodeError::BadReceipt { index } => {
+                write!(f, "tombstone receipt at index {index} is not canonical")
             }
         }
     }
@@ -162,6 +211,7 @@ impl MemoryStore {
         for cell in self.cells.values() {
             encode_cell(&mut out, cell);
         }
+        encode_tombstone_trailer(&mut out, self);
         out
     }
 
@@ -259,10 +309,21 @@ impl MemoryStore {
 
             cells.insert(
                 name.to_string(),
-                MemoryCell::from_parts(name.to_string(), observations, value, lane),
+                MemoryCell::from_parts(name.to_string(), observations, value, lane, Vec::new()),
             );
         }
 
+        if cur.pos != bytes.len() {
+            if bytes.len() - cur.pos >= TOMBSTONE_MAGIC.len()
+                && &bytes[cur.pos..cur.pos + TOMBSTONE_MAGIC.len()] == TOMBSTONE_MAGIC
+            {
+                decode_tombstone_trailer(&mut cur, &mut cells)?;
+            } else {
+                return Err(DecodeError::TrailingBytes {
+                    extra: bytes.len() - cur.pos,
+                });
+            }
+        }
         if cur.pos != bytes.len() {
             return Err(DecodeError::TrailingBytes {
                 extra: bytes.len() - cur.pos,
@@ -271,6 +332,106 @@ impl MemoryStore {
 
         Ok(MemoryStore::from_restored(cells, clock))
     }
+}
+
+fn encode_tombstone_trailer(out: &mut Vec<u8>, store: &MemoryStore) {
+    let tombstoned: Vec<&MemoryCell> = store
+        .cells
+        .values()
+        .filter(|cell| cell.is_tombstoned())
+        .collect();
+    if tombstoned.is_empty() {
+        return;
+    }
+    out.extend_from_slice(TOMBSTONE_MAGIC);
+    out.extend_from_slice(&(tombstoned.len() as u32).to_be_bytes());
+    for cell in tombstoned {
+        let name = cell.name().as_bytes();
+        out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        out.extend_from_slice(name);
+        let records = cell.tombstones();
+        out.extend_from_slice(&(records.len() as u32).to_be_bytes());
+        for record in records {
+            out.extend_from_slice(&record.ts().raw().to_be_bytes());
+            out.extend_from_slice(&record.actor().to_be_bytes());
+            out.extend_from_slice(&record.target_digest());
+            match record.receipt_bytes() {
+                None => out.extend_from_slice(&0u32.to_be_bytes()),
+                Some(bytes) => {
+                    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+    }
+}
+
+fn decode_tombstone_trailer(
+    cur: &mut Cursor<'_>,
+    cells: &mut BTreeMap<String, MemoryCell>,
+) -> Result<(), DecodeError> {
+    let magic = cur.take(TOMBSTONE_MAGIC.len())?;
+    if magic != TOMBSTONE_MAGIC {
+        return Err(DecodeError::BadTombstoneTrailer);
+    }
+    let count = cur.u32()?;
+    if count == 0 {
+        return Err(DecodeError::BadTombstoneTrailer);
+    }
+    let mut prev_name: Option<String> = None;
+    for i in 0..count {
+        let name_len = cur.u32()? as usize;
+        let name_bytes = cur.take(name_len)?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| DecodeError::NonUtf8Name { index: i as usize })?;
+        if let Some(prev) = prev_name.as_deref() {
+            if prev >= name {
+                return Err(DecodeError::NonCanonicalOrder {
+                    kind: OrderKind::TombstoneName,
+                    index: i as usize,
+                });
+            }
+        }
+        prev_name = Some(name.to_string());
+        let record_count = cur.u32()?;
+        if record_count == 0 {
+            return Err(DecodeError::BadTombstoneTrailer);
+        }
+        let mut records: Vec<TombstoneRecord> = Vec::new();
+        for _ in 0..record_count {
+            let ts = HlcWord::from_raw(cur.u64()?);
+            let actor = cur.u64()?;
+            let mut target = [0u8; 32];
+            target.copy_from_slice(cur.take(32)?);
+            let receipt_len = cur.u32()? as usize;
+            let receipt = if receipt_len == 0 {
+                None
+            } else {
+                let bytes = cur.take(receipt_len)?.to_vec();
+                let decoded = ErasureReceipt::from_bytes(&bytes)
+                    .map_err(|_| DecodeError::BadReceipt { index: i as usize })?;
+                if decoded.to_bytes() != bytes || decoded.target_digest != target {
+                    return Err(DecodeError::BadReceipt { index: i as usize });
+                }
+                Some(bytes)
+            };
+            records.push(TombstoneRecord::new(ts, actor, target, receipt));
+        }
+        if !records_are_canonical(&records) {
+            return Err(DecodeError::NonCanonicalOrder {
+                kind: OrderKind::TombstoneRecord,
+                index: i as usize,
+            });
+        }
+        let cell = cells
+            .get_mut(name)
+            .ok_or(DecodeError::UnknownTombstoneCell { index: i as usize })?;
+        if cell.is_tombstoned() {
+            return Err(DecodeError::BadTombstoneTrailer);
+        }
+        cell.set_tombstones(records);
+    }
+    Ok(())
 }
 
 fn encode_cell(out: &mut Vec<u8>, cell: &MemoryCell) {
@@ -286,7 +447,7 @@ fn encode_cell(out: &mut Vec<u8>, cell: &MemoryCell) {
         out.extend_from_slice(&lane.last_seen.raw().to_be_bytes());
     }
 
-    match cell.winner() {
+    match cell.register_winner() {
         None => {
             out.extend_from_slice(&0u64.to_be_bytes());
             out.extend_from_slice(&0u64.to_be_bytes());
@@ -315,7 +476,6 @@ mod tests {
     use super::*;
 
     fn sample() -> MemoryStore {
-        use crate::Edit;
         use weight_lattice::HlcWord as W;
         let mut s = MemoryStore::new("unit");
         let e1 = Edit::new(0, 32, [0xAA; 32], 1, 1).unwrap();

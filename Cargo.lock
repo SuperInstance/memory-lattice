@@ -3,6 +3,17 @@
 version = 3
 
 [[package]]
+name = "forget-cert"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "954a328b79a28b2d15d8d0549cd59a0db4b750ad7ed21387362d949aea8797e1"
+dependencies = [
+ "honest-core",
+ "receipt-ledger",
+ "weight-journal",
+]
+
+[[package]]
 name = "honest-core"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10,10 +21,12 @@ checksum = "1fadb8ae8566dec99ffaa2a59133844d53e8469182cc49fe32cc7471af01001f"
 
 [[package]]
 name = "memory-lattice"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "forget-cert",
  "receipt-ledger",
  "tensor-region-merge",
+ "weight-journal",
  "weight-lattice",
 ]
 

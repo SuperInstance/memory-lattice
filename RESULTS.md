@@ -1,178 +1,137 @@
-# memory-lattice 0.1.0 — Stage 1 RESULTS
+# memory-lattice 0.2.0 — RESULTS (tombstones + forget-cert interop)
 
-Offline-first CRDT agent memory: named memory cells that auto-resolve
-conflicts across devices with receipted merges. No cloud account. Stage 1:
-`MemoryCell`, `MemoryStore`, the cell-by-cell CRDT merge, merge receipting,
-the convergence laws, and the soundness gates. `publish = false`.
+Date: 2027-01-01. `publish = false`. Built in worktree
+`/home/proart/tmp/wt-grok9-lattice` on branch
+`grok/grok9-lattice-refine-20270101`. Not published.
 
-Name: `memory-lattice` re-verified FREE at build time — crates.io returns 404
-for `/api/v1/crates/memory-lattice`.
+PRE-REGISTRATION.md sha256
+`c423a8b2f2da283a2bb0d756f2860af774af080a288321afd8a729c40f990cfb`
+(frozen before the first 0.2.0 test; unchanged after the run).
 
-## Composition (not duplication)
+Baseline is published memory-lattice 0.1.0. Live-store goldens, ACI kills,
+and the 15,840-flip tamper campaign stayed put.
 
-- `weight-lattice 0.1.1` (by version): the join cells. A `MemoryCell` is a
-  product lattice over three of them: `ActorCounts` (the per-actor Or-set of
-  observations — per-lane max, never a sum), `LwwCell<[u8; 32]>` (the
-  last-writer-wins content register, total order `(ts, actor, digest)`), and
-  `HlcWord` (the logical clock). The lattice code is theirs; this crate
-  composes it.
-- `tensor-region-merge 0.1.1` (by version): the `Lane` of region edits and
-  `merge(base, ours, theirs)` for deterministic conflict provenance. The
-  merge is a pure function of the union of the lanes, so both merge
-  directions report identical conflicts.
-- `receipt-ledger 0.1.0` (by version): every merge pushes one receipt onto
-  the store's `Ledger` — hash-chained, tamper-localized, replayable. Digests
-  are `receipt_ledger::payload_sha256` (honest-core SHA-256); nothing is
-  re-implemented.
-- Zero third-party dependencies. `Cargo.lock` holds exactly five packages:
-  memory-lattice + the three above + their transitive `honest-core 0.1.2`
-  and `weight-journal 0.1.2` (all ours).
+## Composition
 
-## The bare-lattice mapping decision (MSRV conflict, documented)
-
-The stage brief listed `bare-lattice` (newest) as a consumed crate. It is
-deliberately NOT a dependency — the MSRV 1.70 gate forbids it, and the house
-rule for that case is map-without-depending (the precedent receipt-ledger
-set by mapping `verdict-log` out). Evidence, measured:
-
-1. crates.io: bare-lattice versions are `0.1.0, 0.2.0, 0.2.1, 0.2.2, 0.2.3`;
-   newest `0.2.3` declares `rust-version = "1.79"`.
-2. `cargo +1.70.0 check` with bare-lattice 0.2.3:
-   `error: package bare-lattice v0.2.3 cannot be built because it requires
-   rustc 1.79 or newer, while the currently active rustc version is 1.70.0`.
-3. bare-lattice 0.1.0 declares no rust-version, but rustc 1.70 rejects its
-   source: inline-const array expressions (`words: [const { AtomicU32::new(0) };
-   WORDS]`, stabilized in 1.79) fail with E0658.
-
-So no published bare-lattice version builds under MSRV 1.70. The join-cell
-role is mapped onto `weight-lattice 0.1.1` — the same `JoinSemilattice`
-discipline (idempotent/commutative/associative joins, `Delta`, changed flags)
-at MSRV 1.70. Remap plan for stage 2: if the MSRV moves to 1.79, bare-lattice
-0.2.3 slots in for the fixed-width owner cells (`OrCell`/`MaxCell`/`GSet`);
-the trait shape is identical.
+- `weight-lattice 0.1.1`, `tensor-region-merge 0.1.1`, `receipt-ledger 0.1.0`
+  — unchanged.
+- `forget-cert 0.2.0` (by registry version): erasure receipts and
+  `verify_erasure`. [measured] crates.io max version 0.2.0, rust-version
+  1.70, not yanked.
+- `weight-journal 0.1.2` is a dev-dependency so tests can name `Hlc`.
+- Lock keeps transitive `honest-core 0.1.2`, matching the 0.1.0 lock.
+  `honest-core 0.1.3` is published; this candidate does not move that pin.
+- `bare-lattice` stays mapped-not-depended (MSRV 1.79 > 1.70).
+- Cargo.lock sha256
+  `8527d93fc4371a5402b7a2d691a0ad3b0cc1c0e3ea8b8c1ff56ce009c8a2fc07`.
 
 ## [measured] Test counts
 
-`cargo test` (stable 1.99.1): **57 passed, 0 failed, 1 ignored** —
-17 unit (cell 6, encoding 5, receipt 2, store 4) + 6 laws + 7 conflicts +
-7 receipts + 4 replay + 3 golden (+1 ignored printer) + 11 negative +
-2 doctests (lib example + README example).
+`cargo test --locked` (stable 1.99.1): **72 passed, 0 failed, 1 ignored**.
 
-`cargo +1.70.0 test`: **57 passed, 0 failed, 1 ignored** (Cargo.lock moved
-aside for the run, restored byte-identical afterwards; sha256
-`a1e16d70d7ffe6b6a38e97b39d649dbfee8d633a42938b79aefe74445e61b24d` before and
-after).
+Split: 20 unit + 6 laws + 7 conflicts + 7 receipts + 4 replay + 3 golden
+(+1 ignored printer) + 11 negative + 3 kills + 8 tombstone + 3 doctests
+(lib example + two README examples).
 
-## [measured] ACI convergence evidence (the pre-registered kill gate)
+0.1.0 was 57 passed, 0 failed, 1 ignored. The added 15 are 3 unit, 3 kills,
+8 tombstone, and 1 README doctest.
 
-5 fixed seeds (SplitMix64, zero-dependency PRNG), 3 devices × 12 seeded
-random edits each (4 memory keys, overlapping region space):
+`cargo +1.70.0 test --locked`: **72 passed, 0 failed, 1 ignored**.
+The lockfile was not moved aside. Cargo 1.70 accepted `--locked`.
 
-- commutativity `merge(a,b) == merge(b,a)` on canonical bytes: 5/5 seeds;
-- associativity `merge(merge(a,b),c) == merge(a,merge(b,c))`: 5/5 seeds;
-- idempotence `merge(a,a) == a`: 5/5 seeds;
-- all six merge orders of a,b,c converge: 5/5 seeds;
-- offline reconcile (two independently edited stores, either merge order):
-  same post-digest;
-- re-merge of a converged store: `changed` empty, pre == post digest.
+`cargo +1.101.0 clippy --all-targets --locked -- -D warnings`: clean.
+`cargo fmt --check`: clean.
 
-Kill status: **not triggered** — the merge converges commutatively,
-associatively and idempotently, and every merge is receipted.
+## [measured] Frozen 0.1.0 gates
 
-## [measured] Golden pins
+- ACI laws on the five stage-1 seeds: commutativity, associativity,
+  idempotence, and all six merge orders still pass.
+- `keep_self` and `take_theirs` still fail commutativity.
+- Golden seed `0x6D46_5F00_1234_5678`:
+  - store digest
+    `200dd72ed8f5488ae7c51fac290e18687c956368108e8f9feb18ebbbb15f7c9d`
+  - ledger root
+    `b3deea9e965903f674633d9904de582d392d2fdd206297013575eeb0cb9be06a`
+  - 4 cells, 2 merge receipts
+- Live encoding stays `MLAT` version 1 with no `MLTOMB1` trailer.
+- Tamper campaign: **1980 bytes × 8 = 15,840 flips, 0 missed**.
 
-Golden scenario: seed `0x6D46_5F00_1234_5678`, three devices, fixed merge
-order (a←b, then ←c):
+## [measured] Pre-registered kills
 
-- **merged store digest**: `200dd72ed8f5488ae7c51fac290e18687c956368108e8f9feb18ebbbb15f7c9d`
-- **ledger root**: `b3deea9e965903f674633d9904de582d392d2fdd206297013575eeb0cb9be06a`
-- clock `1782579211886657547`, encoding 2796 bytes, 4 cells, 2 merge
-  receipts (both `memory-merge-conflicted` — the seeded scenario conflicts).
+K-TOMB-1. Tombstoned cell never resurrects through any merge order.
+`resurrected/checked = 0/96`. Pairwise supporting check `0/32`.
 
-Pinned in `tests/golden.rs`; any behavioral change breaks the build.
+K-TOMB-2. Forged erasure receipt on a live cell is refused.
+`refused/presented = 4/4`. forget-cert `!erased/presented = 4/4`.
+The live cell stayed live.
 
-## [measured] Merge-receipt result
+K-TOMB-3. Tombstone without its bound receipt verifies as
+unreceipted-delete. `unreceipted/cases = 3/3`. `certified/cases = 0/3`.
+An unbound valid forget-cert receipt did not upgrade the verdict.
 
-- Every `merge` pushes exactly one receipt: actor = device label, action kind
-  `memory-merge` (clean) or `memory-merge-conflicted`, verdict `Accept` (the
-  merge converged; conflicts are provenance, not failure), logical time =
-  the merged clock word.
-- The payload is the canonical merge record `MLMRGE1`: pre/post store
-  digests, merged clock, the changed cell names, and — per conflicted cell —
-  the full tensor-region-merge `Summary` bytes (applied regions + conflicts
-  with actor/seq provenance). `payload_sha256(record) == receipt.payload_digest`
-  is asserted.
-- Ledger verification: `verify(None)` reports `Outcome::Unanchored` (honest,
-  never a plain OK); `verify(Some(&anchor))` reports `Outcome::Anchored`.
-- Tamper localization: tampering the middle record's payload digest of a
-  3-receipt ledger fails at `VerifyFault::Record { index: 1 }` — exact.
-- Store-bytes tamper: exhaustive single-bit campaign over the merged store's
-  canonical encoding — **1980 bytes × 8 bits = 15,840 flips, 0 missed**
-  (every flip is either refused by the decoder with a typed error or yields
-  a different store digest).
-- Replay: the same fixed-seed scenario run twice gives byte-identical store
-  encodings and byte-identical ledgers; `replay_checked` reproduces the chain;
-  a tampered event sequence is caught (`ReplayError`).
+Kill status: **not triggered**.
 
-Sample rendered receipt line (golden scenario):
+## [measured] New capabilities
 
-```text
-#0 laptop did memory-merge-conflicted: accepted; at logical-time 27200000179904:11; payload digest 5dfbcfd7…; chain head 61e58b8e…
-```
+- `MemoryStore::tombstone` marks a cell deleted. Merge keeps it deleted
+  even when a peer writes a later digest.
+- Local `write` on a tombstoned cell returns `StoreError::Tombstoned`.
+- `tombstone_receipted` binds canonical forget-cert receipt bytes when the
+  receipt target matches the digest recorded at tombstone time.
+- `verify_delete` returns `CertifiedLogical` or `CertifiedCryptographic`
+  only when the bound receipt verifies against the forget-cert store.
+  A bound receipt with no store is `Refused(StoreAbsent)`.
+- A store with any tombstone appends an `MLTOMB1` trailer. Round-trip is
+  byte-identical.
+- `MLFRAM1` wraps canonical store bytes plus the payload SHA-256. A flipped
+  payload byte is refused. This is a byte convention, not a transport.
 
-## [measured] Negative controls
+## Disclosed API moves
 
-- `keep_self` (a "sync" that never joins): fails commutativity — caught by
-  the same harness that passes the real merge on the same scenarios; it
-  passes associativity/idempotence/permutations trivially, and that exact
-  failure profile is pinned, so a harness that silently stops checking a law
-  is itself caught.
-- `take_theirs` (destructive overwrite): fails commutativity — caught.
-- Encoding negatives, all refused with typed errors: bad magic, bad version,
-  short input, trailing bytes, non-canonical cell names, duplicate cell
-  names, non-canonical observation actors, non-canonical lane edits,
-  degenerate (zero-length) lane edits. A canonical hand-built image decodes
-  and re-encodes byte-identically (the hand encoder and the crate agree).
+These return types moved so a tombstone refusal is not reported as an edit
+error. Goldens and wire codes did not move.
+
+- `MemoryCell::write`: `Result<(), EditError>` → `Result<(), CellError>`
+- `MemoryStore::write`: `Result<(), EditError>` → `Result<(), StoreError>`
+
+`set_value` and `observe` keep their `()` signatures and ignore a
+tombstoned cell. `try_set_value` and `try_observe` return the refusal.
+
+## Blast radius
+
+- crates.io reverse dependencies of `memory-lattice`: **0**. [measured]
+- One unpublished local consumer was found:
+  `/home/proart/tmp/grok8-build/certain-memory-cert`, pin
+  `memory-lattice = "=0.1.0"`. crates.io returns 404 for that crate name.
+- Re-gate scratch copy: baseline on 0.1.0 **12/12**. A `[patch.crates-io]`
+  path to this 0.2.0 candidate was unused while the pin stayed `=0.1.0`.
+  After the scratch pin was set to `=0.2.0`, the patched candidate compiled
+  and the suite passed **12/12**. The original consumer tree was not edited.
+
+## Honest limits
+
+- [measured] A tombstone hides `value()`. The canonical body still carries
+  the pre-delete register so the underlying join stays convergent.
+- [design] Certified erasure is forget-cert's verdict against forget-cert's
+  store. This crate does not shred keys, wipe disks, or erase backups.
+- [design] Digests stay opaque. Binding compares the receipt target to the
+  digest recorded at tombstone time. This crate does not re-hash content.
+- [design] `HlcWord` and weight-journal `Hlc` pack differently. Raw words
+  are not reinterpreted.
+- [inferred] A 0.1.0 decoder refuses a tombstoned image as trailing bytes.
+  Live images stay readable by 0.1.0.
+- [design] `replace_cell` remains a local transplant that can break
+  monotonicity. The receipted merge path does not use it.
+- [design] Delta/gossip, ledger anchors, 10k-scenario scale-up, HLC epoch
+  policy, and a polyglot hook remain stage-2 leftovers.
+- forget-cert's own limit still applies: a master-seed holder can re-derive
+  content keys. KMS custody is not implemented.
 
 ## Gates
 
-- `cargo test` stable: 57 passed, 0 failed.
-- `cargo +1.70.0 test`: 57 passed, 0 failed; lock aside/restore
-  byte-identical (sha256 above).
-- `cargo clippy --all-targets -- -D warnings`: clean.
+- `cargo test --locked` stable: 72 passed, 0 failed, 1 ignored.
+- `cargo +1.70.0 test --locked`: 72 passed, 0 failed, 1 ignored.
+- `cargo +1.101.0 clippy --all-targets --locked -- -D warnings`: clean.
 - `cargo fmt --check`: clean.
-- `#![forbid(unsafe_code)]`; MSRV 1.70 (`rust-version = "1.70"`); zero
-  third-party deps beyond our crates; `publish = false`; LICENSE-MIT +
-  LICENSE-APACHE present.
-
-## Honest notes
-
-- `Receipt::timestamp_logical` carries the weight-lattice `HlcWord` raw word;
-  receipt-ledger renders it through the weight-journal Hlc lens (48-bit ms <<
-  16 | counter). The value is preserved exactly under max-join; only the
-  rendering interpretation differs.
-- The device label is receipt-side identity, not state: it is not in the
-  canonical encoding, so two stores with equal cells + clock share a digest.
-- Merge receipts are directional (pre/post digests differ by direction);
-  the convergence laws are stated over the post-merge store state, which is
-  direction-independent.
-- `HlcWord`'s millisecond field wraps after ~557 years and has no epoch of
-  its own (inherited from weight-lattice 0.1.1, documented there).
-
-## Stage 2 needs
-
-1. **Deletion / tombstones**: no delete in a pure join. Either map in
-   bare-lattice 0.2's `OrSet` (2P remove-wins, needs MSRV 1.79) or design a
-   tombstone cell at MSRV 1.70 — and hand erasure proofs to the forget-cert
-   lane rather than reinventing them.
-2. **Delta/gossip transport**: weight-lattice `Delta` (and bare-lattice's
-   frame codec if remapped) for send-only-what-the-peer-lacks sync; csfl-sync
-   composition per the seed synthesis.
-3. **Anchor distribution**: stores verify unanchored today; stage 2 should
-   carry the ledger anchor out of band (or chain it into a family root) so
-   `Outcome::Anchored` is the normal path.
-4. **Scale-up**: property harness to 10k random scenarios (the
-   tensor-region-merge scale) and a cross-run golden corpus.
-5. **Hlc epoch policy** and the timestamp rendering unification.
-6. **Polyglot-conformance hook**: the canonical `MLAT` encoding is the
-   byte-exact identity candidate for the cross-substrate determinism lane.
+- `#![forbid(unsafe_code)]`; MSRV 1.70; `publish = false`;
+  LICENSE-MIT + LICENSE-APACHE present.

@@ -10,6 +10,11 @@
 //! merge emits a hash-chained [`receipt_ledger::Receipt`] recording the
 //! pre/post store digests and which cells changed.
 //!
+//! A cell can be tombstoned. The tombstone is a grow-only mark: merge never
+//! resurrects it. A tombstone may bind a `forget-cert` erasure receipt.
+//! Without that bound receipt the delete is unreceipted, never certified
+//! erasure.
+//!
 //! ## Composition (not duplication)
 //!
 //! - `weight-lattice 0.1.1` (by version): the join-semilattice cells —
@@ -23,9 +28,14 @@
 //! - `receipt-ledger 0.1.0` (by version): every merge is receipted —
 //!   [`receipt_ledger::Ledger`], [`receipt_ledger::Receipt`],
 //!   [`receipt_ledger::payload_sha256`], with tamper localization and replay.
+//! - `forget-cert 0.2.0` (by version): erasure receipts and
+//!   [`forget_cert::verify_erasure`]. A bound receipt is certified only when
+//!   forget-cert says the target was erased.
 //! - `bare-lattice`: NOT a dependency — every published version requires
 //!   rustc >= 1.79 while this crate's MSRV is 1.70; the join-cell role is
-//!   mapped onto weight-lattice (see `Cargo.toml` and RESULTS.md).
+//!   mapped onto weight-lattice (see `Cargo.toml` and RESULTS.md). The
+//!   transport frame `MLFRAM1` is a byte convention, not a bare-lattice
+//!   codec.
 //!
 //! ## The laws
 //!
@@ -45,10 +55,10 @@
 //!
 //! ## What this does not do
 //!
-//! - No delete: a memory cell, once written, cannot be removed by a join
-//!   (tombstones are a stage-2 concern, cf. the forget-cert lane).
-//! - No transport: this crate defines the merge algebra and the receipts,
-//!   not how stores travel between devices.
+//! - A tombstone hides the live value. It does not shred keys or wipe disks.
+//!   Certified erasure is forget-cert's verdict against forget-cert's store.
+//! - No network transport: [`frame`] is a byte convention for one store
+//!   image, not a gossip protocol.
 //! - Digests are opaque: the lattice compares them, it never hashes or
 //!   interprets content.
 //!
@@ -88,17 +98,28 @@
 #![warn(missing_docs)]
 
 pub mod cell;
+pub mod delete;
 pub mod encoding;
+pub mod error;
+pub mod frame;
 pub mod receipt;
 pub mod store;
+pub mod tombstone;
 
 pub use cell::MemoryCell;
-pub use encoding::{DecodeError, OrderKind, MAGIC, VERSION};
+pub use delete::{verify_cell_delete, verify_presented_receipt, DeleteRefuseReason, DeleteVerdict};
+pub use encoding::{DecodeError, OrderKind, MAGIC, TOMBSTONE_MAGIC, VERSION};
+pub use error::{CellError, StoreError};
+pub use frame::{decode_frame, encode_frame, FrameError, FRAME_MAGIC};
 pub use receipt::{CellConflict, MergeOutcome, ACTION_CLEAN, ACTION_CONFLICTED};
 pub use store::MemoryStore;
+pub use tombstone::TombstoneRecord;
 
 // Composition re-exports: callers of this crate get the composed types
 // without adding the dependencies themselves.
+pub use forget_cert::{
+    verify_erasure, ErasureMode, ErasureReceipt, ErasureRequest, ErasureStore, ErasureVerdict,
+};
 pub use receipt_ledger::{digest_hex, Digest, Ledger, Receipt, Verdict, VerifyFault};
 pub use tensor_region_merge::{ConflictReport, Edit, Lane, MergeResult, Region};
 pub use weight_lattice::{ActorCounts, HlcWord, LwwCell};
