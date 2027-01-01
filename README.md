@@ -168,4 +168,8 @@ role is mapped onto `weight-lattice` (the same join-semilattice discipline)
 without depending on it. The evidence is in `RESULTS.md`.
 
 MSRV 1.70. `#![forbid(unsafe_code)]`. Zero third-party dependencies beyond
-the four crates above. `publish = false`.
+the four crates above. `publish = false` at the 0.2.0 session. Subsequently published on crates.io (max 0.2.0 at this prose correction).
+
+## License
+
+MIT OR Apache-2.0 — see [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE).
