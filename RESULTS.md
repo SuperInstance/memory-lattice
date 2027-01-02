@@ -1,8 +1,8 @@
 # memory-lattice 0.2.0 — RESULTS (tombstones + forget-cert interop)
 
-Date: 2027-01-01. `publish = false`. Built in worktree
+Date: 2027-01-01. `publish = false` at that session. Built in worktree
 `/home/proart/tmp/wt-grok9-lattice` on branch
-`grok/grok9-lattice-refine-20270101`. Not published.
+`grok/grok9-lattice-refine-20270101`. Not published in that session. Subsequently published on crates.io (max 0.2.0 at this prose correction).
 
 PRE-REGISTRATION.md sha256
 `c423a8b2f2da283a2bb0d756f2860af774af080a288321afd8a729c40f990cfb`
@@ -100,9 +100,9 @@ tombstoned cell. `try_set_value` and `try_observe` return the refusal.
 ## Blast radius
 
 - crates.io reverse dependencies of `memory-lattice`: **0**. [measured]
-- One unpublished local consumer was found:
+- One unpublished local consumer was found at that session:
   `/home/proart/tmp/grok8-build/certain-memory-cert`, pin
-  `memory-lattice = "=0.1.0"`. crates.io returns 404 for that crate name.
+  `memory-lattice = "=0.1.0"`. crates.io returned 404 for that crate name then. certain-memory-cert was subsequently published on crates.io (max 0.1.0 at this prose correction).
 - Re-gate scratch copy: baseline on 0.1.0 **12/12**. A `[patch.crates-io]`
   path to this 0.2.0 candidate was unused while the pin stayed `=0.1.0`.
   After the scratch pin was set to `=0.2.0`, the patched candidate compiled
@@ -133,5 +133,5 @@ tombstoned cell. `try_set_value` and `try_observe` return the refusal.
 - `cargo +1.70.0 test --locked`: 72 passed, 0 failed, 1 ignored.
 - `cargo +1.101.0 clippy --all-targets --locked -- -D warnings`: clean.
 - `cargo fmt --check`: clean.
-- `#![forbid(unsafe_code)]`; MSRV 1.70; `publish = false`;
+- `#![forbid(unsafe_code)]`; MSRV 1.70; `publish = false` at that session; subsequently published on crates.io;
   LICENSE-MIT + LICENSE-APACHE present.
